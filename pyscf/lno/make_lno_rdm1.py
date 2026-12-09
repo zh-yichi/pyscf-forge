@@ -240,6 +240,94 @@ def make_full_rdm1_vir(eris, moeocc, moevir):
 
     return dm
 
+def make_lo_rdm1_1h(eris, moeocc, moevir, u):
+    r''' Occupied and virtual MP2 density matrices with one localized hole, both from
+        a single pass over the amplitudes t2(iK,ab), K being the localized hole.
+
+        This gives the same matrices as `make_lo_rdm1_occ_1h` and `make_lo_rdm1_vir_1h`,
+        which build the amplitudes separately, and for the occupied one once per pair
+        of occupied blocks.
+
+        Math:
+            With S(i,ab) = t2(iK,ab) + t2(iK,ba) and A(i,ab) = t2(iK,ab) - t2(iK,ba)
+            dmoo(i,j) = - \sum_{Kab} [ S(i,ab) S(j,ab) / 2 + 3 A(i,ab) A(j,ab) / 2 ]
+            dmvv(a,b) =   \sum_{Kic} [ S(i,ac) S(i,bc) / 2 + 3 A(i,ac) A(i,bc) / 2 ]
+            which are symmetric rank-k updates (np.dot of a matrix with its own transpose
+            is one in numpy).
+
+        The amplitudes of one localized hole are held in memory (2 * nocc * nvir**2
+        numbers). If they do not fit, or for complex integrals, the two separate
+        functions are called instead.
+
+        Args:
+            eris : ERI object
+                Provides `ovL` in the canonical MOs.
+            u : np.ndarray
+                Overlap between the canonical and localized occupied orbitals, i.e.,
+                    u(i,i') = <i|i'>
+
+        Returns:
+            dmoo, dmvv
+    '''
+    nocc, nvir, naux = eris.nocc, eris.nvir, eris.naux
+    dtype = eris.dtype
+    dsize = eris.dsize
+    nOcc = u.shape[1]
+
+    mem_avail = eris.max_memory - lib.current_memory()[0]
+    mem_t2 = 2 * nocc*nvir**2 * dsize/1e6
+    if dtype != np.float64 or mem_t2 > mem_avail*0.7:
+        logger.debug1(eris, 'make_lo_rdm1_1h     :  falling back to the separate occ and vir '
+                      'functions (dtype = %s  t2 mem = %.2f MB  avail mem = %.2f MB)',
+                      dtype, mem_t2, mem_avail)
+        return (make_lo_rdm1_occ_1h(eris, moeocc, moevir, u),
+                make_lo_rdm1_vir_1h(eris, moeocc, moevir, u))
+
+    # the memory left is for the (Kv|L) of a block of localized holes and the (iv|L)
+    # of a block of occupied orbitals
+    M = max(0, mem_avail*0.7 - mem_t2) * 1e6/dsize
+    Occblksize = max(1, min(nOcc, int(np.floor(M*0.3/(nvir*naux)))))
+    occblksize = max(1, min(nocc, int(np.floor(M*0.3/(nvir*naux)))))
+    if DEBUG_BLKSIZE: occblksize = max(1,nocc//2)
+    logger.debug1(eris, 'make_lo_rdm1_1h     :  nocc = %d  nvir = %d  nOcc = %d  naux = %d  '
+                  'Occblksize = %d  occblksize = %d  t2 mem = %.2f MB',
+                  nocc, nvir, nOcc, naux, Occblksize, occblksize, mem_t2)
+
+    moeOcc, u = subspace_eigh(np.diag(moeocc), u)
+    eov = moeocc[:,None] - moevir
+
+    dmoo = np.zeros((nocc,nocc))
+    dmvv = np.zeros((nvir,nvir))
+    t2 = np.empty((nocc,nvir,nvir))
+    s2 = np.empty((nocc,nvir,nvir))
+    for K0,K1 in lib.prange(0,nOcc,Occblksize):
+        KvL = eris.xform_occ(u[:,K0:K1])
+        for K in range(K0,K1):
+            eKv = moeOcc[K] - moevir
+            # t2(i,ab) = (ia|Kb) / (e_i - e_a + e_K - e_b)
+            for i0,i1 in lib.prange(0,nocc,occblksize):
+                ivL = eris.get_occ_blk(i0,i1)
+                # np.dot rather than lib.dot: the latter sums the auxiliary index over
+                # threads in no fixed order when naux >> nocc*nvir, so that two calls
+                # could differ by round-off
+                np.dot(ivL.reshape(-1,naux), KvL[K-K0].T, out=t2[i0:i1].reshape(-1,nvir))
+                ivL = None
+            for i in range(nocc):
+                t2[i] /= eov[i][:,None] + eKv
+                np.add(t2[i], t2[i].T, out=s2[i])   # S
+                t2[i] *= 2
+                t2[i] -= s2[i]                      # A = t - t^T = 2t - S
+            for x,fac in ((s2,0.5), (t2,1.5)):
+                x1 = x.reshape(nocc,-1)
+                dmoo -= fac * np.dot(x1, x1.T)
+                x1 = x.reshape(-1,nvir)
+                dmvv += fac * np.dot(x1.T, x1)
+                x1 = None
+        KvL = None
+    t2 = s2 = None
+
+    return dmoo, dmvv
+
 def make_lo_rdm1_occ_1h(eris, moeocc, moevir, u):
     r''' Occupied MP2 density matrix with one localized hole
 

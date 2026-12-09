@@ -82,7 +82,10 @@ def make_las(mlno, eris, orbloc, lno_type, lno_param):
     if lno_type[0] == lno_type[1] == '1h':
         # NOTE: uvir_loc is not used in 1h/1h, so we pass None
         if getattr(mlno, 'with_df', None):
-            dmoo, dmvv = make_lo_rdm1_1h_df(eris, moeocc, moevir, uocc_loc)
+            if getattr(mlno, 'fast_las', True):
+                dmoo, dmvv = make_lo_rdm1_1h_df_fast(eris, moeocc, moevir, uocc_loc)
+            else:
+                dmoo, dmvv = make_lo_rdm1_1h_df(eris, moeocc, moevir, uocc_loc)
         else:
             dmoo, dmvv = make_lo_rdm1_1h(eris, moeocc, moevir, uocc_loc)
     else:
@@ -661,6 +664,99 @@ def make_lo_rdm1_1h_df(eris, moeocc, moevir, uocc):
         eKv_a = None
 
     return [dmoo_a, dmoo_b], [dmvv_a, dmvv_b]
+
+
+def make_lo_rdm1_1h_df_fast(eris, moeocc, moevir, uocc):
+    r'''
+    Create unrestricted MP2 density matrix with one localized hole
+    Density-fitted version, same matrices as `make_lo_rdm1_1h_df`
+
+    For each localized hole K the amplitudes t(Ka,ib) of the same and of the opposite
+    spin are built once, and all the density matrices they contribute to are
+    accumulated from them as symmetric rank-k updates (np.dot of a matrix with its
+    own transpose is one in numpy). In `make_lo_rdm1_1h_df` the
+    amplitudes are rebuilt for each pair of occupied blocks, and (Kv|L) twice per spin.
+
+    The amplitudes of one localized hole are held in memory (nocc * nvir**2 numbers).
+    If they do not fit, or for complex integrals, `make_lo_rdm1_1h_df` is called.
+
+    Args and notation: see `make_lo_rdm1_1h_df`
+    '''
+    log = logger.new_logger(eris)
+
+    nocc, nvir, naux = eris.nocc, eris.nvir, eris.naux
+    dtype = eris.dtype
+    dsize = eris.dsize
+    nOcc = [uocc[0].shape[1], uocc[1].shape[1]]
+    spins = 'ab'
+
+    mem_avail = eris.max_memory - lib.current_memory()[0]
+    mem_t2 = (max(nocc)*max(nvir)**2 + max(nvir)**2) * dsize / 1e6
+    if dtype != np.float64 or mem_t2 > mem_avail * 0.7:
+        log.debug1('make_lo_rdm1_1h_df_fast: falling back to make_lo_rdm1_1h_df '
+                   '(dtype=%s t2_mem=%.2f MB avail_mem=%.2f MB)', dtype, mem_t2, mem_avail)
+        return make_lo_rdm1_1h_df(eris, moeocc, moevir, uocc)
+
+    # the memory left is for the (Kv|L) of a block of localized holes and the (iv|L)
+    # of a block of occupied orbitals
+    M = max(0, mem_avail * 0.7 - mem_t2) * 1e6 / dsize
+    blksize = max(1, int(np.floor(M * 0.3 / (max(nvir) * naux))))
+    occblksize = [max(1, min(nocc[s], blksize)) for s in range(2)]
+    if DEBUG_BLKSIZE: occblksize = [max(1, nocc[s] // 2) for s in range(2)]
+    log.debug1('make_lo_rdm1_1h_df_fast: nocc=%s nvir=%s nOcc=%s naux=%d blksize=%s t2_mem=%.2f MB',
+               nocc, nvir, nOcc, naux, occblksize, mem_t2)
+
+    eov = [moeocc[s][:, None] - moevir[s] for s in range(2)]
+
+    def make_t2(s, KvL, eKv):
+        # t2[i,b,a] = (ib|Ka) / (e_i - e_b + e_K - e_a), i and b of spin s
+        t2 = np.empty((nocc[s], nvir[s], KvL.shape[0]))
+        for i0, i1 in lib.prange(0, nocc[s], occblksize[s]):
+            ivL = eris.get_occ_blk(i0, i1, spin=spins[s])
+            # np.dot rather than lib.dot: the latter sums the auxiliary index over
+            # threads in no fixed order when naux >> nocc*nvir, so that two calls
+            # could differ by round-off
+            np.dot(ivL.reshape(-1, naux), KvL.T, out=t2[i0:i1].reshape(-1, KvL.shape[0]))
+            ivL = None
+        for i in range(nocc[s]):
+            t2[i] /= eov[s][i][:, None] + eKv
+        return t2
+
+    dmoo = [np.zeros((nocc[s], nocc[s])) for s in range(2)]
+    dmvv = [np.zeros((nvir[s], nvir[s])) for s in range(2)]
+
+    for s in range(2):      # spin of the localized hole
+        if nOcc[s] == 0:
+            continue
+        o = 1 - s           # the opposite spin
+        moeK, u = lno.subspace_eigh(np.diag(moeocc[s]), uocc[s])
+        for K0, K1 in lib.prange(0, nOcc[s], min(nOcc[s], blksize)):
+            KvL = eris.xform_occ(u[:, K0:K1], spin=spins[s])
+            for K in range(K0, K1):
+                eKv = moeK[K] - moevir[s]
+
+                # same spin: T(Ka,ib) = t(Ka,ib) - t(Kb,ia)
+                t2 = make_t2(s, KvL[K-K0], eKv)
+                for i in range(nocc[s]):
+                    t2[i] = t2[i] - t2[i].T
+                x = t2.reshape(nocc[s], -1)
+                dmoo[s] += np.dot(x, x.T)
+                x = t2.reshape(-1, nvir[s])
+                dmvv[s] += np.dot(x.T, x)
+                t2 = x = None
+
+                # opposite spin: t(Ka,i'b')
+                t2 = make_t2(o, KvL[K-K0], eKv)
+                x = t2.reshape(nocc[o], -1)
+                dmoo[o] += 2 * np.dot(x, x.T)
+                x = t2.reshape(-1, nvir[s])
+                dmvv[s] += np.dot(x.T, x)
+                for i in range(nocc[o]):
+                    dmvv[o] += np.dot(t2[i], t2[i].T)
+                t2 = x = None
+            KvL = None
+
+    return dmoo, dmvv
 
 
 #####------ Density Fitted ERIS code

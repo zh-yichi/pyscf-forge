@@ -41,7 +41,7 @@ from pyscf.lib import logger
 from pyscf import lib
 from pyscf import __config__
 
-from pyscf.lno.make_lno_rdm1 import make_lo_rdm1_occ, make_lo_rdm1_vir
+from pyscf.lno.make_lno_rdm1 import make_lo_rdm1_occ, make_lo_rdm1_vir, make_lo_rdm1_1h
 
 einsum = lib.einsum
 
@@ -142,6 +142,7 @@ def make_las(mlno, eris, orbloc, lno_type, lno_param):
     ''' Projection of LO onto occ and vir
     '''
     uocc_loc = reduce(np.dot, (orbloc.T.conj(), s1e, orbocc))
+    # SVD on <LO|MO_OCC> to active MO_OCC (large overlap), standby(medium), frozen(small)
     uocc_loc, uocc_std, uocc_orth = \
             projection_construction(uocc_loc, mlno.lo_proj_thresh, mlno.lo_proj_thresh_active)
     if uocc_loc.shape[1] == 0:
@@ -162,7 +163,12 @@ def make_las(mlno, eris, orbloc, lno_type, lno_param):
 
     ''' LNO construction
     '''
-    dmoo = mlno.make_lo_rdm1_occ(eris, moeocc, moevir, uocc_loc, uvir_loc, lno_type[0])
+    if getattr(mlno, 'fast_las', True) and lno_type[0] == lno_type[1] == '1h':
+        # both density matrices from one pass over the MP2 amplitudes
+        dmoo, dmvv = mlno.make_lo_rdm1_1h(eris, moeocc, moevir, uocc_loc)
+    else:
+        dmoo = mlno.make_lo_rdm1_occ(eris, moeocc, moevir, uocc_loc, uvir_loc, lno_type[0])
+        dmvv = None
     if mlno._match_oldcode: dmoo *= 0.5 # TO MATCH OLD LNO CODE
     dmoo = reduce(np.dot, (uocc_orth.T.conj(), dmoo, uocc_orth))
     if lno_param[0]['norb'] is not None:
@@ -174,7 +180,8 @@ def make_las(mlno, eris, orbloc, lno_type, lno_param):
     uoccact_loc = np.linalg.multi_dot((orboccact.T.conj(), s1e, orbloc))
     cput1 = log.timer_debug1('make_lo_rdm1_occ', *cput1)
 
-    dmvv = mlno.make_lo_rdm1_vir(eris, moeocc, moevir, uocc_loc, uvir_loc, lno_type[1])
+    if dmvv is None:
+        dmvv = mlno.make_lo_rdm1_vir(eris, moeocc, moevir, uocc_loc, uvir_loc, lno_type[1])
     if mlno._match_oldcode: dmvv *= 0.5 # TO MATCH OLD LNO CODE
     if uvir_orth is not None:
         dmvv = reduce(np.dot, (uvir_orth.T.conj(), dmvv, uvir_orth))
@@ -328,6 +335,10 @@ class LNO(lib.StreamObject):
         self.lno_norb = None
         self.lo_proj_thresh = 1e-10
         self.lo_proj_thresh_active = 0.1
+        # If True (default), the occ and vir MP2 density matrices of the '1h'/'1h' LNOs
+        # are built together from a single pass over the amplitudes. Set to False for
+        # the original functions, which give the same matrices in more time.
+        self.fast_las = True
 
         # extra parameters
         self.frag_wghtlist = None
@@ -412,6 +423,7 @@ class LNO(lib.StreamObject):
         log.info('lno_norb = %s', self.lno_norb)
         log.info('lo_proj_thresh = %s', self.lo_proj_thresh)
         log.info('lo_proj_thresh_active = %s', self.lo_proj_thresh_active)
+        log.info('fast_las = %s', self.fast_las)
         log.info('verbose_imp = %s', self.verbose_imp)
         log.info('_ovL = %s', self._ovL)
         log.info('_ovL_to_save = %s', self._ovL_to_save)
@@ -530,6 +542,9 @@ class LNO(lib.StreamObject):
 
     def make_lo_rdm1_vir(self, eris, moeocc, moevir, uocc_loc, uvir_loc, vir_lno_type):
         return make_lo_rdm1_vir(eris, moeocc, moevir, uocc_loc, uvir_loc, vir_lno_type)
+
+    def make_lo_rdm1_1h(self, eris, moeocc, moevir, uocc_loc):
+        return make_lo_rdm1_1h(eris, moeocc, moevir, uocc_loc)
 
     def _precompute(self, *args, **kwargs):
         pass
