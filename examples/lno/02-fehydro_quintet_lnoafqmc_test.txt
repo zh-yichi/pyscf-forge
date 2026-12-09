@@ -1,6 +1,0 @@
-[Fe(H2O)6]2+ quintet, LNO-AFQMC/upt2CCSD test: fragment 1 (O1H2H16), lno_thresh = [1e-04, 1e-05], 50 walkers, 10 + 50 blocks, seed 7
-old = make_lo_rdm1_1h_df, new = trot as it is (make_lo_rdm1_1h_df_fast); fragment energies in Ha
-      LAS (alpha, beta)       nocc       E(LNO-MP2)      E(LNO-CCSD)     E(LNO-AFQMC)      error   time/s
- old           (70, 66)   (13, 13)    -0.2093197655    -0.2176505691      -0.22058486   4.57e-04     61.3
- new           (70, 66)   (13, 13)    -0.2093197655    -0.2176505691      -0.22058486   4.57e-04     52.6
-diff                                       -5.6e-16         -4.4e-16          2.7e-10
